@@ -24,7 +24,6 @@ pub struct CsvMetricRow {
     pub bw_usage: f64,
     pub net_iface_rate: f64,
     pub score: f64,
-    pub priority: usize,
     pub weight: u32,
     pub healthy: bool,
     pub unix_timestamp: i64,
@@ -55,7 +54,7 @@ impl CsvMetricsLogger {
 
         writeln!(
             writer,
-            "no,ingest,update,node_id,cpu_usage,mem_usage,max_mem,rx_bytes,tx_bytes,rx_rate,tx_rate,bw_usage,net_iface_rate,score,priority,weight,healthy,unix_timestamp"
+            "no,ingest,update,node_id,cpu_usage,mem_usage,max_mem,rx_bytes,tx_bytes,rx_rate,tx_rate,bw_usage,net_iface_rate,score,weight,healthy,unix_timestamp"
         )?;
         writer.flush()?;
 
@@ -68,7 +67,7 @@ impl CsvMetricsLogger {
                     let node_escaped = csv_escape(&row.node_id);
                     let _ = writeln!(
                         writer,
-                        "{},{},{},{},{:.6},{:.6},{},{},{},{:.4},{:.4},{:.6},{:.2},{:.6},{},{},{},{}",
+                        "{},{},{},{},{:.6},{:.6},{},{},{},{:.4},{:.4},{:.6},{:.2},{:.6},{},{},{}",
                         row_no,
                         row.ingest_count,
                         row.update_count,
@@ -83,7 +82,6 @@ impl CsvMetricsLogger {
                         row.bw_usage,
                         row.net_iface_rate,
                         row.score,
-                        row.priority,
                         row.weight,
                         row.healthy,
                         row.unix_timestamp

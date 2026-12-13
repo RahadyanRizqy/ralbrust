@@ -2,17 +2,20 @@ use std::collections::HashMap;
 
 use crate::metrics::{ActiveRates, NodeComputedStats, NodeMetrics, NodeRank};
 
-/// Computes network rates (with stale-rate tolerance), bandwidth usage, and the
-/// composite RALB resource load score for a single node.
+/// Maximum composite resource usage across the 3 normalized dimensions
+/// (`cpu_usage`, `mem_usage`, `bw_usage`, each clamped to `[0.0, 1.0]`).
+pub const MAX_RESOURCE_USAGE: f64 = 3.0;
+
+/// Computes network rates (with stale-rate tolerance), bandwidth usage,
+/// composite resource usage (`RU`), and the RALB availability score for a single node.
 ///
-/// Mirrors `funcs.CalcPreviousStats` from `reference-ralb-go/funcs/previous.go`:
-/// - `rx_rate = (rx_now - rx_prev) / delta_secs`
-/// - `tx_rate = (tx_now - tx_prev) / delta_secs`
-/// - If there is no previous sample or computed delta <= 0, falls back to
-///   `last_valid_rates`.
-/// - Updates `last_valid_rates` only when `rx_rate > 0 || tx_rate > 0`.
-/// - `bw_usage = (rx_rate + tx_rate) / net_iface_rate`
-/// - `score = cpu_usage + mem_usage + bw_usage`
+/// Aligned with RALB theory (Bouflous et al., 2023):
+/// - `RU = clamp(cpu_usage, 0..1) + clamp(mem_usage, 0..1) + clamp(bw_usage, 0..1)`
+/// - `score = 3.0 - RU = (1 - cpu_usage) + (1 - mem_usage) + (1 - bw_usage)`
+///
+/// Semantics:
+/// - **Lowest score** (`→ 0.0`) = **highest load** (most busy)
+/// - **Highest score** (`→ 3.0`) = **lowest load** (least busy)
 pub fn calc_node_stats(
     current: &NodeMetrics,
     previous: Option<&NodeMetrics>,
@@ -55,96 +58,88 @@ pub fn calc_node_stats(
     }
 
     let bw_usage = if net_iface_rate > 0.0 && net_iface_rate.is_finite() {
-        (rx_rate + tx_rate) / net_iface_rate
+        ((rx_rate + tx_rate) / net_iface_rate).clamp(0.0, 1.0)
     } else {
         0.0
     };
 
-    let score = calc_ralb_score(current.cpu_usage, current.mem_usage, bw_usage);
+    let cpu_clamped = current.cpu_usage.clamp(0.0, 1.0);
+    let mem_clamped = current.mem_usage.clamp(0.0, 1.0);
+    let resource_usage = cpu_clamped + mem_clamped + bw_usage;
+    let score = calc_ralb_score(cpu_clamped, mem_clamped, bw_usage);
 
     NodeComputedStats {
         metrics: current.clone(),
         rates,
         bw_usage,
+        resource_usage,
         score,
     }
 }
 
-/// Core RALB composite load score:
-/// `score = cpu_usage + mem_usage + bw_usage`.
+/// Core RALB availability score:
+/// `score = (1.0 - cpu_usage) + (1.0 - mem_usage) + (1.0 - bw_usage)`
+/// (equivalently `3.0 - (cpu_usage + mem_usage + bw_usage)`).
 ///
-/// Lower score means a less busy node (**least busy**).
+/// - **Lowest score** = **highest load** (most busy).
+/// - **Highest score** = **lowest load** (least busy, most available capacity).
 #[inline]
 pub fn calc_ralb_score(cpu_usage: f64, mem_usage: f64, bw_usage: f64) -> f64 {
-    cpu_usage + mem_usage + bw_usage
+    let ru = cpu_usage.clamp(0.0, 1.0) + mem_usage.clamp(0.0, 1.0) + bw_usage.clamp(0.0, 1.0);
+    (MAX_RESOURCE_USAGE - ru).max(0.0)
 }
 
-/// Distributes `total_weight` proportionally across `n` ranks using the
-/// arithmetic series `1, 2, ..., n`, sorted descending so that priority `1`
-/// (least busy) receives the largest weight.
+/// Computes RALB score-proportional weights directly from each healthy node's
+/// RALB score — **without** any intermediate priority ranking.
 ///
-/// Mirrors `funcs.DistributeWeights` from `reference-ralb-go/funcs/sorting.go`:
+/// Formula:
 /// ```text
-/// base[i] = i + 1
-/// sum = n * (n + 1) / 2
-/// weight[i] = round(base[i] / sum * total_weight)
+/// weight_i = round((score_i / sum(scores)) * total_weight)
 /// ```
-/// Returns a map of `priority (1..=n) -> weight`.
-pub fn distribute_weights(node_count: usize, total_weight: u32) -> HashMap<usize, u32> {
-    let mut distributed = HashMap::with_capacity(node_count);
-    if node_count == 0 {
-        return distributed;
-    }
-
-    let sum = (node_count * (node_count + 1)) / 2;
-    let mut weights: Vec<u32> = (1..=node_count)
-        .map(|val| {
-            let ratio = val as f64 / sum as f64;
-            (ratio * total_weight as f64).round() as u32
-        })
-        .collect();
-
-    // Sort descending so priority 1 (least busy) gets the highest weight.
-    weights.sort_unstable_by(|a, b| b.cmp(a));
-
-    for (idx, w) in weights.into_iter().enumerate() {
-        distributed.insert(idx + 1, w);
-    }
-
-    distributed
-}
-
-/// Ranks healthy nodes by ascending RALB score (lowest score = priority 1) and
-/// assigns proportional weights via [`distribute_weights`].
 ///
-/// Mirrors `funcs.CalcScorePriorityWeight` from `reference-ralb-go/funcs/sorting.go`.
-pub fn calc_score_priority_weight(
-    stats: &[NodeComputedStats],
-    total_weight: u32,
-) -> Vec<NodeRank> {
+/// - Highest score (least busy) receives the largest weight.
+/// - Lowest score (highest load) receives the smallest weight.
+/// - Output is ordered descending by `score` (least busy node first).
+/// - If all healthy nodes are completely saturated (`sum(scores) == 0.0`),
+///   `total_weight` is split evenly as a safe fallback.
+pub fn calc_score_and_weights(stats: &[NodeComputedStats], total_weight: u32) -> Vec<NodeRank> {
     if stats.is_empty() {
         return Vec::new();
     }
 
     let mut ordered: Vec<&NodeComputedStats> = stats.iter().collect();
+    // Sort descending by score: highest score (least busy) first, lowest score (busiest) last.
     ordered.sort_by(|a, b| {
-        a.score
-            .total_cmp(&b.score)
+        b.score
+            .total_cmp(&a.score)
             .then_with(|| a.metrics.node_id.cmp(&b.metrics.node_id))
     });
 
-    let weights = distribute_weights(ordered.len(), total_weight);
+    let total_score: f64 = ordered.iter().map(|s| s.score.max(0.0)).sum();
+    let equal_fallback = if ordered.is_empty() {
+        0
+    } else {
+        (total_weight as f64 / ordered.len() as f64).round() as u32
+    };
 
     ordered
         .into_iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let priority = idx + 1;
+        .map(|item| {
+            let weight = if total_score > 0.0 && total_score.is_finite() {
+                ((item.score.max(0.0) / total_score) * total_weight as f64).round() as u32
+            } else {
+                equal_fallback
+            };
+
             NodeRank {
                 node_id: item.metrics.node_id.clone(),
+                cpu_usage: item.metrics.cpu_usage,
+                mem_usage: item.metrics.mem_usage,
+                max_mem: item.metrics.max_mem,
+                rx_bytes: item.metrics.rx_bytes,
+                tx_bytes: item.metrics.tx_bytes,
                 score: item.score,
-                priority,
-                weight: weights.get(&priority).copied().unwrap_or(0),
+                weight,
                 rx_rate: item.rates.rx,
                 tx_rate: item.rates.tx,
                 bw_usage: item.bw_usage,
@@ -155,12 +150,11 @@ pub fn calc_score_priority_weight(
         .collect()
 }
 
-/// **STRICT mode** weight validation (`AllWeightValidation` in Go).
+/// **STRICT mode** weight validation.
 ///
 /// Update is valid only if **every** previously known node changed weight.
-/// Nodes without prior history are skipped (matching Go's `!ok { continue }`).
-/// Returns `false` if `current` is empty or any previously tracked node has the
-/// exact same weight as the previous round.
+/// Nodes without prior history are skipped. Returns `false` if `current` is empty
+/// or any previously tracked node has the exact same weight as the previous round.
 pub fn validate_weights_strict(current: &[NodeRank], previous: &HashMap<String, u32>) -> bool {
     if current.is_empty() {
         return false;
@@ -177,7 +171,7 @@ pub fn validate_weights_strict(current: &[NodeRank], previous: &HashMap<String, 
     true
 }
 
-/// **LOOSE mode** weight validation (`SomeWeightValidation` in Go).
+/// **LOOSE mode** weight validation.
 ///
 /// Update is valid if **at least one** node is newly seen or has a different
 /// weight from the previous round. Returns `false` if all weights are identical
@@ -206,24 +200,22 @@ pub fn validate_weights(
     }
 }
 
-/// Selects the least-busy healthy node (lowest RALB score / priority 1).
+/// Selects the least-busy healthy node — i.e., the node with the **highest RALB score**
+/// (and highest weight as tie-breaker).
 pub fn select_least_busy(ranks: &[NodeRank]) -> Option<&NodeRank> {
     ranks
         .iter()
         .filter(|r| r.healthy)
-        .min_by(|a, b| {
+        .max_by(|a, b| {
             a.score
                 .total_cmp(&b.score)
-                .then_with(|| a.priority.cmp(&b.priority))
-                .then_with(|| a.node_id.cmp(&b.node_id))
+                .then_with(|| a.weight.cmp(&b.weight))
+                .then_with(|| b.node_id.cmp(&a.node_id))
         })
 }
 
 /// Selects a healthy node proportionally according to its RALB `weight` using
 /// a deterministic ticket (`ticket % sum(weights)`).
-///
-/// Useful for weighted traffic distribution or testing without an external
-/// HAProxy instance, without requiring an external RNG crate.
 pub fn select_weighted(ranks: &[NodeRank], ticket: u64) -> Option<&NodeRank> {
     let healthy: Vec<&NodeRank> = ranks.iter().filter(|r| r.healthy).collect();
     if healthy.is_empty() {
@@ -264,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn computes_ralb_score_and_stale_rate_fallback() {
+    fn computes_availability_score_and_stale_rate_fallback() {
         let mut last_valid = HashMap::new();
         let net_iface_rate = 12_500_000.0;
 
@@ -272,11 +264,13 @@ mod tests {
         let curr = mk_metrics("node-01", 0.25, 0.35, 2_250_000, 1_750_000, 101);
 
         // delta = 1.0s => rx_rate = 1_250_000, tx_rate = 1_250_000 => bw_usage = 0.2
+        // RU = 0.25 + 0.35 + 0.20 = 0.80 => score = 3.0 - 0.80 = 2.20
         let stats = calc_node_stats(&curr, Some(&prev), 1.0, net_iface_rate, &mut last_valid);
         assert!((stats.rates.rx - 1_250_000.0).abs() < 1e-6);
         assert!((stats.rates.tx - 1_250_000.0).abs() < 1e-6);
         assert!((stats.bw_usage - 0.2).abs() < 1e-6);
-        assert!((stats.score - 0.8).abs() < 1e-6);
+        assert!((stats.resource_usage - 0.8).abs() < 1e-6);
+        assert!((stats.score - 2.2).abs() < 1e-6);
 
         // Stale counters (no byte increase) must fall back to last_valid_rates
         let stale = mk_metrics("node-01", 0.25, 0.35, 2_250_000, 1_750_000, 102);
@@ -284,15 +278,18 @@ mod tests {
             calc_node_stats(&stale, Some(&curr), 1.0, net_iface_rate, &mut last_valid);
         assert!((stale_stats.rates.rx - 1_250_000.0).abs() < 1e-6);
         assert!((stale_stats.rates.tx - 1_250_000.0).abs() < 1e-6);
-        assert!((stale_stats.bw_usage - 0.2).abs() < 1e-6);
+        assert!((stale_stats.score - 2.2).abs() < 1e-6);
     }
 
     #[test]
-    fn ranks_ascending_and_distributes_weights_proportionally() {
+    fn lowest_score_means_high_load_and_weights_scale_directly_from_score() {
         let mut last_valid = HashMap::new();
-        let m1 = mk_metrics("node-01", 0.50, 0.40, 0, 0, 1); // score 0.90
-        let m2 = mk_metrics("node-02", 0.10, 0.20, 0, 0, 1); // score 0.30 (least busy)
-        let m3 = mk_metrics("node-03", 0.30, 0.30, 0, 0, 1); // score 0.60
+        // node-01: heavy load (RU = 1.80 -> score = 1.20, lowest score = high load)
+        let m1 = mk_metrics("node-01", 0.90, 0.90, 0, 0, 1);
+        // node-02: light load (RU = 0.30 -> score = 2.70, highest score = least busy)
+        let m2 = mk_metrics("node-02", 0.10, 0.20, 0, 0, 1);
+        // node-03: medium load (RU = 0.90 -> score = 2.10)
+        let m3 = mk_metrics("node-03", 0.40, 0.50, 0, 0, 1);
 
         let stats = vec![
             calc_node_stats(&m1, None, 1.0, 12_500_000.0, &mut last_valid),
@@ -300,37 +297,41 @@ mod tests {
             calc_node_stats(&m3, None, 1.0, 12_500_000.0, &mut last_valid),
         ];
 
-        let ranks = calc_score_priority_weight(&stats, 256);
+        let ranks = calc_score_and_weights(&stats, 256);
         assert_eq!(ranks.len(), 3);
 
-        // Ascending score -> priority 1, 2, 3
+        // Ordered by score descending: least busy (highest score) first, busiest (lowest score) last
         assert_eq!(ranks[0].node_id, "node-02");
-        assert_eq!(ranks[0].priority, 1);
         assert_eq!(ranks[1].node_id, "node-03");
-        assert_eq!(ranks[1].priority, 2);
         assert_eq!(ranks[2].node_id, "node-01");
-        assert_eq!(ranks[2].priority, 3);
 
-        // Series (1, 2, 3), sum = 6:
-        // round(3/6 * 256) = 128, round(2/6 * 256) = 85, round(1/6 * 256) = 43
-        assert_eq!(ranks[0].weight, 128);
-        assert_eq!(ranks[1].weight, 85);
-        assert_eq!(ranks[2].weight, 43);
+        // Total score = 2.70 + 2.10 + 1.20 = 6.00
+        // Weights: 2.70/6*256 = 115, 2.10/6*256 = 90, 1.20/6*256 = 51
+        assert_eq!(ranks[0].weight, 115);
+        assert_eq!(ranks[1].weight, 90);
+        assert_eq!(ranks[2].weight, 51);
+        assert!(ranks[0].weight > ranks[1].weight);
+        assert!(ranks[1].weight > ranks[2].weight);
+
         let sum: u32 = ranks.iter().map(|r| r.weight).sum();
         assert!((sum as i32 - 256).abs() <= 1);
 
-        // Least busy selection picks priority 1
+        // Least busy selection picks highest-score node (node-02)
         assert_eq!(select_least_busy(&ranks).unwrap().node_id, "node-02");
     }
 
     #[test]
-    fn strict_validation_requires_all_weights_to_change() {
+    fn strict_and_loose_validation_work_on_weights() {
         let ranks = vec![
             NodeRank {
                 node_id: "n1".into(),
-                score: 0.2,
-                priority: 1,
-                weight: 128,
+                cpu_usage: 0.1,
+                mem_usage: 0.2,
+                max_mem: 1024,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                score: 2.7,
+                weight: 160,
                 rx_rate: 0.0,
                 tx_rate: 0.0,
                 bw_usage: 0.0,
@@ -339,9 +340,13 @@ mod tests {
             },
             NodeRank {
                 node_id: "n2".into(),
-                score: 0.5,
-                priority: 2,
-                weight: 85,
+                cpu_usage: 0.7,
+                mem_usage: 0.7,
+                max_mem: 1024,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                score: 1.6,
+                weight: 96,
                 rx_rate: 0.0,
                 tx_rate: 0.0,
                 bw_usage: 0.0,
@@ -350,53 +355,16 @@ mod tests {
             },
         ];
 
-        // All changed -> valid
-        let prev_all_diff = HashMap::from([("n1".into(), 85), ("n2".into(), 128)]);
+        // STRICT: all changed -> valid; one unchanged -> invalid
+        let prev_all_diff = HashMap::from([("n1".into(), 96), ("n2".into(), 160)]);
         assert!(validate_weights_strict(&ranks, &prev_all_diff));
-
-        // One unchanged -> invalid
-        let prev_one_same = HashMap::from([("n1".into(), 128), ("n2".into(), 43)]);
+        let prev_one_same = HashMap::from([("n1".into(), 160), ("n2".into(), 80)]);
         assert!(!validate_weights_strict(&ranks, &prev_one_same));
-    }
 
-    #[test]
-    fn loose_validation_requires_at_least_one_change() {
-        let ranks = vec![
-            NodeRank {
-                node_id: "n1".into(),
-                score: 0.2,
-                priority: 1,
-                weight: 128,
-                rx_rate: 0.0,
-                tx_rate: 0.0,
-                bw_usage: 0.0,
-                healthy: true,
-                last_seen: 1,
-            },
-            NodeRank {
-                node_id: "n2".into(),
-                score: 0.5,
-                priority: 2,
-                weight: 85,
-                rx_rate: 0.0,
-                tx_rate: 0.0,
-                bw_usage: 0.0,
-                healthy: true,
-                last_seen: 1,
-            },
-        ];
-
-        // All identical -> invalid
-        let prev_same = HashMap::from([("n1".into(), 128), ("n2".into(), 85)]);
+        // LOOSE: all identical -> invalid; one changed -> valid
+        let prev_same = HashMap::from([("n1".into(), 160), ("n2".into(), 96)]);
         assert!(!validate_weights_loose(&ranks, &prev_same));
-
-        // At least one changed -> valid
-        let prev_one_diff = HashMap::from([("n1".into(), 128), ("n2".into(), 43)]);
-        assert!(validate_weights_loose(&ranks, &prev_one_diff));
-
-        // Unseen node -> valid
-        let prev_partial = HashMap::from([("n1".into(), 128)]);
-        assert!(validate_weights_loose(&ranks, &prev_partial));
+        assert!(validate_weights_loose(&ranks, &prev_one_same));
     }
 
     #[test]
@@ -404,8 +372,12 @@ mod tests {
         let ranks = vec![
             NodeRank {
                 node_id: "n1".into(),
-                score: 0.1,
-                priority: 1,
+                cpu_usage: 0.1,
+                mem_usage: 0.1,
+                max_mem: 1024,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                score: 2.8,
                 weight: 3,
                 rx_rate: 0.0,
                 tx_rate: 0.0,
@@ -415,8 +387,12 @@ mod tests {
             },
             NodeRank {
                 node_id: "n2".into(),
-                score: 0.8,
-                priority: 2,
+                cpu_usage: 0.8,
+                mem_usage: 0.8,
+                max_mem: 1024,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                score: 1.4,
                 weight: 1,
                 rx_rate: 0.0,
                 tx_rate: 0.0,

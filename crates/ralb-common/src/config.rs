@@ -25,6 +25,9 @@ pub struct RalbConfig {
     pub bind_addr: String,
     pub lb_port: u16,
     pub admin_port: u16,
+    /// Enable/disable the HAProxy-style HTML stats dashboard (`GET /` and `GET /ui`)
+    /// on `admin_port`. When `false`, UI routes are not mounted.
+    pub stats_ui_enabled: bool,
     /// Optional TCP forwarding port; when set, `ralb-lb` proxies raw TCP traffic
     /// to the selected child node's configured `addr`.
     pub proxy_port: Option<u16>,
@@ -47,6 +50,7 @@ impl Default for RalbConfig {
             bind_addr: "0.0.0.0".to_string(),
             lb_port: 8080,
             admin_port: 8081,
+            stats_ui_enabled: false,
             proxy_port: None,
             stale_timeout_secs: 10,
             tcp_keepalive_secs: 60,
@@ -86,6 +90,7 @@ impl RalbConfig {
             .unwrap_or(defaults.bind_addr);
         let lb_port = parse_u16(&get, "LB_PORT", defaults.lb_port);
         let admin_port = parse_u16(&get, "ADMIN_PORT", defaults.admin_port);
+        let stats_ui_enabled = parse_bool(&get, "STATS_UI_ENABLED", defaults.stats_ui_enabled);
         let proxy_port = get("PROXY_PORT").and_then(|v| v.trim().parse::<u16>().ok());
         let stale_timeout_secs = parse_i64(&get, "STALE_TIMEOUT_SECS", defaults.stale_timeout_secs);
         let tcp_keepalive_secs = parse_u64(&get, "TCP_KEEPALIVE", defaults.tcp_keepalive_secs);
@@ -101,6 +106,7 @@ impl RalbConfig {
             bind_addr,
             lb_port,
             admin_port,
+            stats_ui_enabled,
             proxy_port,
             stale_timeout_secs,
             tcp_keepalive_secs,

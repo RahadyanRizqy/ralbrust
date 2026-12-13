@@ -109,11 +109,14 @@ Load balancer menyediakan endpoint HTTP ringan untuk pemantauan:
 # Cek health status
 curl http://localhost:8081/health
 
-# Lihat stats semua node
+# Lihat stats semua node (JSON)
 curl http://localhost:8081/stats
 
-# Ambil node yang dipilih (least busy)
+# Ambil node yang dipilih (least busy / skor tertinggi)
 curl http://localhost:8081/select
+
+# Buka Web UI Stats bergaya HAProxy (hanya aktif jika STATS_UI_ENABLED=true)
+# http://localhost:8081/  atau  http://localhost:8081/ui
 ```
 
 ## 📊 Metric Format
@@ -132,18 +135,22 @@ NodeMetrics {
 }
 ```
 
-### Response Format (`/stats`, `/select`)
+### Response Format (`/stats`)
 
 ```json
 [
     {
-        "node_id": "node-01",
-        "score": 0.45,
-        "priority": 1,
-        "weight": 128,
-        "rx_rate": 1024.0,
-        "tx_rate": 512.0,
-        "bw_usage": 0.12,
+        "node_id": "node-02",
+        "cpu_usage": 0.15,
+        "mem_usage": 0.25,
+        "max_mem": 4294967296,
+        "rx_bytes": 102400,
+        "tx_bytes": 51200,
+        "score": 2.5877,
+        "weight": 155,
+        "rx_rate": 102400.0,
+        "tx_rate": 51200.0,
+        "bw_usage": 0.0123,
         "healthy": true,
         "last_seen": 1700000000
     }
@@ -196,6 +203,7 @@ ralbrust/
 │           ├── tcp_server.rs
 │           ├── balancer.rs
 │           ├── csv_logger.rs
+│           ├── stats_ui.rs
 │           ├── proxy.rs
 │           └── health.rs
 └── tests/                  # integration test (opsional)
@@ -213,6 +221,7 @@ ralbrust/
 | `LB_BIND_ADDR` | Alamat bind server LB & admin | `0.0.0.0` |
 | `LB_PORT` | TCP port untuk penerimaan exporter | `8080` |
 | `ADMIN_PORT` | HTTP admin port (`/health`, `/stats`, `/select`) | `8081` |
+| `STATS_UI_ENABLED` | Aktifkan Web UI stats bergaya HAProxy di `GET /` & `/ui` | `false` |
 | `PROXY_PORT` | Port TCP reverse proxy opsional ke node terpilih | *(nonaktif)* |
 | `CHILD_NODES` | Daftar node `id:ip:port` dipisahkan koma | *(kosong)* |
 | `STALE_TIMEOUT_SECS` | Batas waktu tanpa metrik sebelum node *unhealthy* | `10` |
@@ -247,25 +256,25 @@ Per node dikumpulkan:
 - `tx_rate`: Jaringan keluar rate (bytes/sec)
 - `bw_usage`: Bandwidth usage = (rx_rate + tx_rate) / net_iface_rate
 
-### 2. Score Calculation
+### 2. Score Calculation (Tanpa Priority)
 
+Sesuai teori RALB (*Resource-Aware Least Busy*):
 ```
-score = cpu_usage + mem_usage + bw_usage
+RU    = clamp(cpu_usage, 0..1) + clamp(mem_usage, 0..1) + clamp(bw_usage, 0..1)
+score = 3.0 - RU   // = (1 - cpu_usage) + (1 - mem_usage) + (1 - bw_usage)
 ```
 
-Semakin rendah skor, berarti semakin sedikit beban node.
+- **Skor terendah (`→ 0.0`)** = **beban tinggi** (*most busy*).
+- **Skor tertinggi (`→ 3.0`)** = **beban rendah** (*least busy* / kapasitas tersedia paling besar).
 
-### 3. Ranking & Weight Distribution
+### 3. Direct Proportional Weight Distribution
 
-1. Urutkan node berdasarkan skor ascending (skor terendah = prioritas 1)
-2. Prioritas ditetapkan `1..n`
-3. Bobot didistribusikan proporsional:
-   ```
-   base[i] = i + 1
-   sum = n * (n + 1) / 2
-   weight[i] = round(base[i] / sum * total_weight)
-   ```
-4. Hasil bobot diurutkan descending: prioritas 1 (least busy) mendapat bobot terbesar
+Tidak ada mekanisme `priority` perantara—bobot dihitung langsung proporsional dari skor RALB:
+```
+weight[i] = round((score[i] / sum(scores)) * total_weight)
+```
+- Node dengan **skor tertinggi** (*least busy*) otomatis mendapat **bobot terbesar** dan menjadi target utama `/select`.
+- Node dengan **skor terendah** (beban tinggi) mendapat **bobot terkecil**.
 
 ### 4. Weight Validation
 

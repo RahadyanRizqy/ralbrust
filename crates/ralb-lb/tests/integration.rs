@@ -40,6 +40,7 @@ async fn tcp_exporters_push_binary_metrics_and_lb_selects_least_busy() {
     let mut exp1 = TcpStream::connect(addr).await.expect("connect exp1");
     let mut exp2 = TcpStream::connect(addr).await.expect("connect exp2");
 
+    // node-01: heavy load (RU = 1.30 -> lower RALB score = 1.70)
     write_message(
         &mut exp1,
         &Message::Metrics(sample_metrics("node-01", 0.70, 0.60, 1_000, 1_000, 100)),
@@ -47,6 +48,7 @@ async fn tcp_exporters_push_binary_metrics_and_lb_selects_least_busy() {
     .await
     .expect("push node-01 metrics");
 
+    // node-02: light load (RU = 0.40 -> higher RALB score = 2.60 = least busy)
     write_message(
         &mut exp2,
         &Message::Metrics(sample_metrics("node-02", 0.15, 0.25, 1_000, 1_000, 100)),
@@ -60,14 +62,18 @@ async fn tcp_exporters_push_binary_metrics_and_lb_selects_least_busy() {
     assert_eq!(health.nodes, 2);
     assert_eq!(health.connected, 2);
     assert_eq!(health.healthy, 2);
+    assert_eq!(health.selected_node.as_deref(), Some("node-02"));
 
     let selected = balancer.select_node(false).expect("select least busy node");
     assert_eq!(selected.node_id, "node-02");
-    assert_eq!(selected.priority, 1);
+    assert!(selected.score > 2.0);
 
     let stats = balancer.stats_snapshot();
     assert_eq!(stats.len(), 2);
+    // Highest score (least busy) first, lowest score (highest load) second
     assert_eq!(stats[0].node_id, "node-02");
+    assert_eq!(stats[1].node_id, "node-01");
+    assert!(stats[0].score.unwrap() > stats[1].score.unwrap());
     assert!(stats[0].weight > stats[1].weight);
 
     // Simulate TCP disconnect of the least-busy node (node-02)
@@ -91,7 +97,6 @@ async fn tcp_exporters_push_binary_metrics_and_lb_selects_least_busy() {
         .expect("node-02 present in stats");
     assert!(!dropped.healthy);
     assert!(dropped.score.is_none());
-    assert!(dropped.priority.is_none());
     assert_eq!(dropped.weight, 0);
 
     // Reconnect node-02 and verify recovery

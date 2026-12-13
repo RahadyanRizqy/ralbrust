@@ -14,7 +14,6 @@ pub use protocol::{
     MAX_FRAME_SIZE,
 };
 pub use ralb::{
-    calc_node_stats, calc_ralb_score, calc_score_priority_weight, distribute_weights,
-    select_least_busy, select_weighted, validate_weights, validate_weights_loose,
-    validate_weights_strict,
+    calc_node_stats, calc_ralb_score, calc_score_and_weights, select_least_busy, select_weighted,
+    validate_weights, validate_weights_loose, validate_weights_strict, MAX_RESOURCE_USAGE,
 };

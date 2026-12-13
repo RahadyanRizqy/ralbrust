@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::balancer::RalbBalancer;
+use crate::stats_ui::STATS_UI_HTML;
 
 #[derive(Deserialize)]
 pub struct SelectQuery {
@@ -21,12 +22,24 @@ pub struct SelectQuery {
 
 /// Builds the lightweight Axum HTTP admin router exposing `/health`, `/stats`,
 /// and `/select` (not used on the critical binary metric path).
+///
+/// When `STATS_UI_ENABLED=true`, also mounts the HAProxy-style HTML dashboard
+/// at `GET /` and `GET /ui`. When `false`, those UI routes are not registered.
 pub fn build_admin_router(balancer: Arc<RalbBalancer>) -> Router {
-    Router::new()
+    let ui_enabled = balancer.config().stats_ui_enabled;
+
+    let mut router = Router::new()
         .route("/health", get(get_health))
         .route("/stats", get(get_stats))
-        .route("/select", get(get_select))
-        .with_state(balancer)
+        .route("/select", get(get_select));
+
+    if ui_enabled {
+        router = router
+            .route("/", get(get_stats_ui))
+            .route("/ui", get(get_stats_ui));
+    }
+
+    router.with_state(balancer)
 }
 
 /// Runs the lightweight HTTP admin server until `shutdown` signals `true`.
@@ -35,7 +48,14 @@ pub async fn run_admin_server(
     balancer: Arc<RalbBalancer>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let ui_enabled = balancer.config().stats_ui_enabled;
     let app = build_admin_router(balancer);
+
+    if ui_enabled {
+        info!("[SUCCESS] HAProxy-style Stats UI enabled at GET / and GET /ui");
+    } else {
+        info!("Stats UI disabled (set STATS_UI_ENABLED=true to enable)");
+    }
 
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         while !*shutdown.borrow() {
@@ -51,6 +71,10 @@ pub async fn run_admin_server(
     }
 }
 
+async fn get_stats_ui() -> Html<&'static str> {
+    Html(STATS_UI_HTML)
+}
+
 async fn get_health(State(balancer): State<Arc<RalbBalancer>>) -> impl IntoResponse {
     Json(balancer.health_snapshot())
 }
@@ -64,7 +88,11 @@ async fn get_select(
     Query(query): Query<SelectQuery>,
 ) -> impl IntoResponse {
     let weighted = matches!(
-        query.mode.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+        query
+            .mode
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("weighted")
     );
 

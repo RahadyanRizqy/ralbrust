@@ -52,6 +52,7 @@ async fn main() {
     info!(
         lb_addr = %lb_addr,
         admin_addr = %admin_addr,
+        stats_ui_enabled = config.stats_ui_enabled,
         proxy_addr = ?proxy_addr,
         total_weight = config.total_weight,
         strict_mode = config.strict_mode,

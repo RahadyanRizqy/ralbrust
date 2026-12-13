@@ -4,32 +4,45 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use ralb_common::{
-    calc_node_stats, calc_score_priority_weight, select_least_busy, select_weighted,
-    validate_weights, ActiveRates, NodeComputedStats, NodeMetrics, NodeRank, RalbConfig,
+    calc_node_stats, calc_score_and_weights, select_least_busy, select_weighted, validate_weights,
+    ActiveRates, NodeComputedStats, NodeMetrics, NodeRank, RalbConfig,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::csv_logger::{CsvMetricRow, CsvMetricsLogger};
 
-/// Response payload for `GET /health`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// Response payload for `GET /health` (also feeds General Process Information in the Stats UI).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct HealthResponse {
     pub status: String,
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub mode: String,
+    pub total_weight: u32,
+    pub net_iface_rate: f64,
     pub nodes: usize,
     pub connected: usize,
     pub healthy: usize,
+    pub ingest_count: u64,
+    pub update_count: u64,
+    pub selected_node: Option<String>,
 }
 
-/// Response element for `GET /stats`.
+/// Response element for `GET /stats` (score & weight only, no priority field).
 ///
-/// Unhealthy/disconnected nodes serialize `score: null`, `priority: null`,
-/// `weight: 0`, and `healthy: false` as specified in PRD Section 9.
+/// Unhealthy/disconnected nodes serialize `score: null`, `weight: 0`, and `healthy: false`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NodeStatsResponse {
     pub node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    pub cpu_usage: f64,
+    pub mem_usage: f64,
+    pub max_mem: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
     pub score: Option<f64>,
-    pub priority: Option<usize>,
     pub weight: u32,
     pub rx_rate: f64,
     pub tx_rate: f64,
@@ -38,12 +51,11 @@ pub struct NodeStatsResponse {
     pub last_seen: i64,
 }
 
-/// Response payload for `GET /select`.
+/// Response payload for `GET /select` (score & weight only, no priority field).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SelectedNode {
     pub node_id: String,
     pub score: f64,
-    pub priority: usize,
     pub weight: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
@@ -82,10 +94,12 @@ struct BalancerState {
 }
 
 /// Thread-safe RALB state engine that ingests binary metrics from child nodes,
-/// calculates scores/priorities/proportional weights, applies STRICT/LOOSE
+/// computes availability scores (`lowest score = highest load`, `highest score = least busy`)
+/// and direct score-proportional weights (without priority ranking), applies STRICT/LOOSE
 /// anti-flapping validation, and selects the least-busy target node.
 pub struct RalbBalancer {
     config: RalbConfig,
+    started_at: Instant,
     state: RwLock<BalancerState>,
     selection_counter: AtomicU64,
     csv_logger: Option<Arc<CsvMetricsLogger>>,
@@ -107,6 +121,7 @@ impl RalbBalancer {
 
         Self {
             config,
+            started_at: Instant::now(),
             state: RwLock::new(BalancerState {
                 nodes,
                 last_valid_rates: HashMap::new(),
@@ -125,8 +140,8 @@ impl RalbBalancer {
     }
 
     /// Processes an incoming [`NodeMetrics`] frame from a child exporter,
-    /// recalculates RALB scores and rankings, and updates active weights when
-    /// STRICT/LOOSE validation passes.
+    /// recalculates RALB scores and score-proportional weights, and updates active
+    /// weights when STRICT/LOOSE validation passes.
     pub fn ingest_metrics(&self, metrics: NodeMetrics) {
         let now = Instant::now();
         let mut state = self.state.write().expect("balancer RwLock poisoned");
@@ -178,7 +193,7 @@ impl RalbBalancer {
     }
 
     /// Marks a child node as disconnected & unhealthy when its persistent TCP
-    /// connection drops, and recalculates rankings among remaining healthy nodes.
+    /// connection drops, and recalculates weights among remaining healthy nodes.
     pub fn on_node_disconnected(&self, node_id: &str) {
         let mut state = self.state.write().expect("balancer RwLock poisoned");
         if let Some(entry) = state.nodes.get_mut(node_id) {
@@ -190,7 +205,7 @@ impl RalbBalancer {
     }
 
     /// Marks any node that has stopped pushing metrics for longer than
-    /// `config.stale_timeout_secs` as unhealthy and updates rankings.
+    /// `config.stale_timeout_secs` as unhealthy and updates weights.
     pub fn sweep_stale_nodes(&self) {
         if self.config.stale_timeout_secs <= 0 {
             return;
@@ -223,32 +238,54 @@ impl RalbBalancer {
         }
     }
 
-    /// Returns a snapshot suitable for `GET /health`.
+    /// Returns a snapshot suitable for `GET /health` and the Stats UI header.
     pub fn health_snapshot(&self) -> HealthResponse {
         let state = self.state.read().expect("balancer RwLock poisoned");
         let nodes = state.nodes.len();
         let connected = state.nodes.values().filter(|n| n.connected).count();
         let healthy = state.nodes.values().filter(|n| n.healthy).count();
+        let selected_node = select_least_busy(&state.ranks).map(|r| r.node_id.clone());
 
         HealthResponse {
             status: "ok".to_string(),
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            mode: if self.config.strict_mode {
+                "STRICT".to_string()
+            } else {
+                "LOOSE".to_string()
+            },
+            total_weight: self.config.total_weight,
+            net_iface_rate: self.config.net_iface_rate,
             nodes,
             connected,
             healthy,
+            ingest_count: state.ingest_count,
+            update_count: state.update_count,
+            selected_node,
         }
     }
 
-    /// Returns per-node statistics suitable for `GET /stats`.
+    /// Returns per-node statistics suitable for `GET /stats` and the Stats UI table.
     pub fn stats_snapshot(&self) -> Vec<NodeStatsResponse> {
         let state = self.state.read().expect("balancer RwLock poisoned");
         let mut out = Vec::with_capacity(state.nodes.len());
 
-        // Healthy nodes first, ordered by priority ascending (priority 1 = least busy)
+        // Healthy nodes first, ordered by RALB score descending (highest score = least busy).
         for rank in &state.ranks {
+            let addr = state
+                .nodes
+                .get(&rank.node_id)
+                .and_then(|e| e.addr.clone());
             out.push(NodeStatsResponse {
                 node_id: rank.node_id.clone(),
+                addr,
+                cpu_usage: rank.cpu_usage,
+                mem_usage: rank.mem_usage,
+                max_mem: rank.max_mem,
+                rx_bytes: rank.rx_bytes,
+                tx_bytes: rank.tx_bytes,
                 score: Some(rank.score),
-                priority: Some(rank.priority),
                 weight: rank.weight,
                 rx_rate: rank.rx_rate,
                 tx_rate: rank.tx_rate,
@@ -258,7 +295,7 @@ impl RalbBalancer {
             });
         }
 
-        // Unhealthy/disconnected nodes appended deterministically by node_id
+        // Unhealthy/disconnected nodes appended deterministically by node_id.
         let mut unhealthy: Vec<(&String, &NodeEntry)> = state
             .nodes
             .iter()
@@ -267,11 +304,20 @@ impl RalbBalancer {
         unhealthy.sort_by(|a, b| a.0.cmp(b.0));
 
         for (node_id, entry) in unhealthy {
-            let last_seen = entry.last_metrics.as_ref().map(|m| m.timestamp).unwrap_or(0);
+            let (last_seen, max_mem, rx_bytes, tx_bytes) = entry
+                .last_metrics
+                .as_ref()
+                .map(|m| (m.timestamp, m.max_mem, m.rx_bytes, m.tx_bytes))
+                .unwrap_or((0, 0, 0, 0));
             out.push(NodeStatsResponse {
                 node_id: node_id.clone(),
+                addr: entry.addr.clone(),
+                cpu_usage: 0.0,
+                mem_usage: 0.0,
+                max_mem,
+                rx_bytes,
+                tx_bytes,
                 score: None,
-                priority: None,
                 weight: 0,
                 rx_rate: 0.0,
                 tx_rate: 0.0,
@@ -286,7 +332,7 @@ impl RalbBalancer {
 
     /// Selects the target child node according to RALB.
     ///
-    /// - `weighted == false` (default): picks the least-busy node (priority 1 / lowest score).
+    /// - `weighted == false` (default): picks the least-busy node (highest RALB score).
     /// - `weighted == true`: distributes selections proportionally using RALB weights.
     pub fn select_node(&self, weighted: bool) -> Option<SelectedNode> {
         let state = self.state.read().expect("balancer RwLock poisoned");
@@ -305,7 +351,6 @@ impl RalbBalancer {
         Some(SelectedNode {
             node_id: chosen.node_id.clone(),
             score: chosen.score,
-            priority: chosen.priority,
             weight: chosen.weight,
             addr,
         })
@@ -332,8 +377,7 @@ impl RalbBalancer {
             return;
         }
 
-        let mut candidate_ranks =
-            calc_score_priority_weight(&healthy_stats, self.config.total_weight);
+        let mut candidate_ranks = calc_score_and_weights(&healthy_stats, self.config.total_weight);
 
         let should_update = validate_weights(
             &candidate_ranks,
@@ -367,7 +411,7 @@ impl RalbBalancer {
                 ingest_count = state.ingest_count,
                 "RALB weight update skipped (anti-flapping validation)"
             );
-            // Preserve previously validated weights while keeping live scores/priorities.
+            // Preserve previously validated weights while keeping live scores.
             for rank in &mut candidate_ranks {
                 if let Some(&prev_weight) = state.active_weights.get(&rank.node_id) {
                     rank.weight = prev_weight;
@@ -377,29 +421,24 @@ impl RalbBalancer {
 
         if let Some(ref csv_logger) = self.csv_logger {
             for rank in &candidate_ranks {
-                if let Some(entry) = state.nodes.get(&rank.node_id) {
-                    if let Some(ref m) = entry.last_metrics {
-                        csv_logger.record(CsvMetricRow {
-                            ingest_count: state.ingest_count,
-                            update_count: state.update_count,
-                            node_id: rank.node_id.clone(),
-                            cpu_usage: m.cpu_usage,
-                            mem_usage: m.mem_usage,
-                            max_mem: m.max_mem,
-                            rx_bytes: m.rx_bytes,
-                            tx_bytes: m.tx_bytes,
-                            rx_rate: rank.rx_rate,
-                            tx_rate: rank.tx_rate,
-                            bw_usage: rank.bw_usage,
-                            net_iface_rate: self.config.net_iface_rate,
-                            score: rank.score,
-                            priority: rank.priority,
-                            weight: rank.weight,
-                            healthy: rank.healthy,
-                            unix_timestamp: rank.last_seen,
-                        });
-                    }
-                }
+                csv_logger.record(CsvMetricRow {
+                    ingest_count: state.ingest_count,
+                    update_count: state.update_count,
+                    node_id: rank.node_id.clone(),
+                    cpu_usage: rank.cpu_usage,
+                    mem_usage: rank.mem_usage,
+                    max_mem: rank.max_mem,
+                    rx_bytes: rank.rx_bytes,
+                    tx_bytes: rank.tx_bytes,
+                    rx_rate: rank.rx_rate,
+                    tx_rate: rank.tx_rate,
+                    bw_usage: rank.bw_usage,
+                    net_iface_rate: self.config.net_iface_rate,
+                    score: rank.score,
+                    weight: rank.weight,
+                    healthy: rank.healthy,
+                    unix_timestamp: rank.last_seen,
+                });
             }
         }
 
