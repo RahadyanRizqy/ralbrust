@@ -59,7 +59,7 @@ tr.warn td{{background:#fff4a3}}
 tr.down td{{background:#ff9c9c}}
 tr.be td{{background:#e8e6d5;font-weight:bold}}
 </style></head><body>
-<h1>RALB Load Balancer v0.1.0 (Rust)</h1>
+<h1>RALB Load Balancer v{ver} (Rust)</h1>
 <div class="sub">Statistics Report for pid {pid}</div>
 <hr>
 <div class="sec">&gt; General process information</div>
@@ -86,6 +86,7 @@ tr.be td{{background:#e8e6d5;font-weight:bold}}
   <a href="/api/stats">/api/stats</a>
   <a href="/select">/select</a>
 </div>"#,
+        ver = env!("CARGO_PKG_VERSION"),
         pid = health.pid,
         up = fmt_uptime(health.uptime_secs),
         mode = escape_html(&health.mode),
