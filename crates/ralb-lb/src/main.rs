@@ -1,22 +1,48 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ralb_common::RalbConfig;
+use ralb_common::{init_logging, LoggingConfig, RalbConfig};
 use ralb_lb::balancer::RalbBalancer;
+use ralb_lb::csv_logger::CsvMetricsLogger;
 use ralb_lb::health::run_admin_server;
 use ralb_lb::proxy::run_tcp_proxy;
 use ralb_lb::tcp_server::run_tcp_server;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{interval, MissedTickBehavior};
-use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
+use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
-
     let config = RalbConfig::from_env();
+    let log_config = LoggingConfig::from_env();
+    let _log_guard = init_logging("ralb-lb", &log_config);
+
+    if let Some(ref guard) = _log_guard {
+        if let Some(path) = guard.file_path() {
+            info!(log_file = %path.display(), "[SUCCESS] file logging initialized");
+        }
+    }
+
+    let csv_logger = if log_config.csv_enabled {
+        match CsvMetricsLogger::start(&log_config.data_dir) {
+            Ok(logger) => {
+                info!(csv_file = %logger.path().display(), "[SUCCESS] CSV metrics logger initialized");
+                Some(Arc::new(logger))
+            }
+            Err(err) => {
+                warn!(
+                    data_dir = %log_config.data_dir,
+                    error = %err,
+                    "[WARN] failed to initialize CSV metrics logger; continuing without CSV"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let lb_addr = config.lb_listen_addr();
     let admin_addr = config.admin_listen_addr();
     let proxy_addr = config
@@ -31,37 +57,46 @@ async fn main() {
         strict_mode = config.strict_mode,
         net_iface_rate = config.net_iface_rate,
         configured_children = config.child_nodes.len(),
-        "starting ralb-lb"
+        "[SUCCESS] starting ralb-lb"
     );
 
     let tcp_listener = match TcpListener::bind(&lb_addr).await {
-        Ok(l) => l,
+        Ok(l) => {
+            info!(addr = %lb_addr, "[SUCCESS] TCP exporter listener bound");
+            l
+        }
         Err(err) => {
-            error!(addr = %lb_addr, error = %err, "failed to bind TCP exporter listener");
+            error!(addr = %lb_addr, error = %err, "[ERROR] failed to bind TCP exporter listener");
             std::process::exit(1);
         }
     };
 
     let admin_listener = match TcpListener::bind(&admin_addr).await {
-        Ok(l) => l,
+        Ok(l) => {
+            info!(addr = %admin_addr, "[SUCCESS] HTTP admin listener bound");
+            l
+        }
         Err(err) => {
-            error!(addr = %admin_addr, error = %err, "failed to bind HTTP admin listener");
+            error!(addr = %admin_addr, error = %err, "[ERROR] failed to bind HTTP admin listener");
             std::process::exit(1);
         }
     };
 
     let proxy_listener = match proxy_addr {
         Some(ref addr) => match TcpListener::bind(addr).await {
-            Ok(l) => Some(l),
+            Ok(l) => {
+                info!(addr = %addr, "[SUCCESS] optional TCP proxy listener bound");
+                Some(l)
+            }
             Err(err) => {
-                error!(addr = %addr, error = %err, "failed to bind optional TCP proxy listener");
+                error!(addr = %addr, error = %err, "[ERROR] failed to bind optional TCP proxy listener");
                 std::process::exit(1);
             }
         },
         None => None,
     };
 
-    let balancer = Arc::new(RalbBalancer::new(config));
+    let balancer = Arc::new(RalbBalancer::with_csv_logger(config, csv_logger));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Spawn stale-node sweeper so silent nodes are marked unhealthy promptly.
@@ -116,16 +151,5 @@ async fn main() {
         let _ = handle.await;
     }
 
-    info!("ralb-lb stopped cleanly");
-}
-
-fn init_tracing() {
-    let default_level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
-
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    info!("[SUCCESS] ralb-lb stopped cleanly");
 }

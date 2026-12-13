@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use ralb_common::{
@@ -8,7 +8,9 @@ use ralb_common::{
     validate_weights, ActiveRates, NodeComputedStats, NodeMetrics, NodeRank, RalbConfig,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+
+use crate::csv_logger::{CsvMetricRow, CsvMetricsLogger};
 
 /// Response payload for `GET /health`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -86,10 +88,15 @@ pub struct RalbBalancer {
     config: RalbConfig,
     state: RwLock<BalancerState>,
     selection_counter: AtomicU64,
+    csv_logger: Option<Arc<CsvMetricsLogger>>,
 }
 
 impl RalbBalancer {
     pub fn new(config: RalbConfig) -> Self {
+        Self::with_csv_logger(config, None)
+    }
+
+    pub fn with_csv_logger(config: RalbConfig, csv_logger: Option<Arc<CsvMetricsLogger>>) -> Self {
         let mut nodes = HashMap::new();
         for child in &config.child_nodes {
             nodes.insert(
@@ -109,6 +116,7 @@ impl RalbBalancer {
                 update_count: 0,
             }),
             selection_counter: AtomicU64::new(0),
+            csv_logger,
         }
     }
 
@@ -209,7 +217,7 @@ impl RalbBalancer {
         if !stale_ids.is_empty() {
             for id in &stale_ids {
                 state.active_weights.remove(id);
-                info!(node_id = %id, "marked node unhealthy due to stale metrics");
+                warn!(node_id = %id, "[WARN] marked node unhealthy due to stale metrics");
             }
             self.recalculate_locked(&mut state);
         }
@@ -344,20 +352,53 @@ impl RalbBalancer {
             } else {
                 "LOOSE"
             };
-            debug!(
+            info!(
                 mode,
                 update_count = state.update_count,
                 ingest_count = state.ingest_count,
                 best_node = %candidate_ranks[0].node_id,
-                best_score = candidate_ranks[0].score,
+                best_score = format_args!("{:.4}", candidate_ranks[0].score),
                 best_weight = candidate_ranks[0].weight,
-                "RALB weights updated"
+                healthy_nodes = candidate_ranks.len(),
+                "[SUCCESS] RALB weights updated"
             );
         } else {
+            debug!(
+                ingest_count = state.ingest_count,
+                "RALB weight update skipped (anti-flapping validation)"
+            );
             // Preserve previously validated weights while keeping live scores/priorities.
             for rank in &mut candidate_ranks {
                 if let Some(&prev_weight) = state.active_weights.get(&rank.node_id) {
                     rank.weight = prev_weight;
+                }
+            }
+        }
+
+        if let Some(ref csv_logger) = self.csv_logger {
+            for rank in &candidate_ranks {
+                if let Some(entry) = state.nodes.get(&rank.node_id) {
+                    if let Some(ref m) = entry.last_metrics {
+                        csv_logger.record(CsvMetricRow {
+                            ingest_count: state.ingest_count,
+                            update_count: state.update_count,
+                            node_id: rank.node_id.clone(),
+                            cpu_usage: m.cpu_usage,
+                            mem_usage: m.mem_usage,
+                            max_mem: m.max_mem,
+                            rx_bytes: m.rx_bytes,
+                            tx_bytes: m.tx_bytes,
+                            rx_rate: rank.rx_rate,
+                            tx_rate: rank.tx_rate,
+                            bw_usage: rank.bw_usage,
+                            net_iface_rate: self.config.net_iface_rate,
+                            score: rank.score,
+                            priority: rank.priority,
+                            weight: rank.weight,
+                            healthy: rank.healthy,
+                            unix_timestamp: rank.last_seen,
+                        });
+                    }
                 }
             }
         }

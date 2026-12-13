@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::balancer::RalbBalancer;
 
@@ -67,12 +67,12 @@ async fn forward_connection(
             stream
         }
         Err(err) => {
-            warn!(
+            error!(
                 peer = %peer,
                 node_id = %target.node_id,
                 upstream = %addr,
                 error = %err,
-                "failed to connect to selected backend"
+                "[ERROR] failed to connect to selected backend"
             );
             return;
         }
@@ -83,7 +83,7 @@ async fn forward_connection(
         node_id = %target.node_id,
         upstream = %addr,
         score = target.score,
-        "forwarding TCP stream to least-busy node"
+        "[SUCCESS] forwarding TCP stream to least-busy node"
     );
 
     if let Err(err) = copy_bidirectional(&mut client, &mut upstream).await {

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::balancer::RalbBalancer;
 
@@ -69,11 +69,23 @@ async fn get_select(
     );
 
     match balancer.select_node(weighted) {
-        Some(selected) => (StatusCode::OK, Json(json!(selected))).into_response(),
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "no healthy nodes available" })),
-        )
-            .into_response(),
+        Some(selected) => {
+            debug!(
+                node_id = %selected.node_id,
+                score = format_args!("{:.4}", selected.score),
+                weight = selected.weight,
+                weighted,
+                "[SUCCESS] GET /select resolved target node"
+            );
+            (StatusCode::OK, Json(json!(selected))).into_response()
+        }
+        None => {
+            warn!("[WARN] GET /select failed: no healthy nodes available");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "no healthy nodes available" })),
+            )
+                .into_response()
+        }
     }
 }

@@ -6,7 +6,7 @@ use ralb_common::{read_message, write_message, Message};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::balancer::RalbBalancer;
 
@@ -73,7 +73,7 @@ async fn handle_exporter_connection(
                     info!(
                         peer = %peer_addr,
                         node_id = %metrics.node_id,
-                        "registered exporter stream"
+                        "[SUCCESS] registered exporter stream"
                     );
                     active_node_id = Some(metrics.node_id.clone());
                 }
@@ -97,11 +97,11 @@ async fn handle_exporter_connection(
                 break;
             }
             Err(err) => {
-                warn!(
+                error!(
                     peer = %peer_addr,
                     node_id = ?active_node_id,
                     error = %err,
-                    "exporter TCP stream error; disconnecting"
+                    "[ERROR] exporter TCP stream error; disconnecting"
                 );
                 break;
             }

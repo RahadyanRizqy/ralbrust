@@ -172,11 +172,12 @@ ralbrust/
 ├── README.md
 ├── PRD.md                  # Product Requirement Document
 ├── crates/
-│   ├── ralb-common/        # tipe data, konfigurasi, utilitas bersama
+│   ├── ralb-common/        # tipe data, konfigurasi, logging, utilitas bersama
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   │       ├── lib.rs
 │   │       ├── config.rs
+│   │       ├── logging.rs
 │   │       ├── protocol.rs
 │   │       ├── metrics.rs
 │   │       ├── ralb.rs
@@ -190,9 +191,11 @@ ralbrust/
 │   └── ralb-lb/            # binary: parent load balancer
 │       ├── Cargo.toml
 │       └── src/
+│           ├── lib.rs
 │           ├── main.rs
 │           ├── tcp_server.rs
 │           ├── balancer.rs
+│           ├── csv_logger.rs
 │           ├── proxy.rs
 │           └── health.rs
 └── tests/                  # integration test (opsional)
@@ -216,6 +219,12 @@ ralbrust/
 | `TOTAL_WEIGHT` | Total weight untuk distribusi bobot | `256` |
 | `NET_IFACE_RATE` | Rate interface jaringan (bytes/sec) | `12500000` |
 | `STRICT_MODE` | Strict validation mode (`true` / `false`) | `false` |
+| `LOGGING_ENABLED` | Aktifkan logging `[SUCCESS]`/`[WARN]`/`[ERROR]` (alias: `LOGGER`) | `false` |
+| `LOG_LEVEL` | Level log (`trace`, `debug`, `info`, `warn`, `error`) | `info` |
+| `LOG_TO_FILE` | Simpan salinan log non-blocking ke folder `LOG_DIR` | `true` |
+| `LOG_DIR` | Direktori output file `.log` | `logs` |
+| `CSV_LOGGING_ENABLED` | Rekam metrik RALB per update ke CSV pada `ralb-lb` | `false` |
+| `DATA_DIR` | Direktori output file `.csv` | `data` |
 
 ### STRICT vs LOOSE Mode
 

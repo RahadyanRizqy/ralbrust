@@ -1,11 +1,13 @@
 pub mod config;
 pub mod error;
+pub mod logging;
 pub mod metrics;
 pub mod protocol;
 pub mod ralb;
 
 pub use config::{parse_child_nodes, ChildNode, ExporterConfig, RalbConfig};
 pub use error::{RalbError, Result};
+pub use logging::{init_logging, LogGuard, LoggingConfig};
 pub use metrics::{ActiveRates, NodeComputedStats, NodeMetrics, NodeRank};
 pub use protocol::{
     decode_frame, decode_payload, encode_frame, read_message, write_message, Message,

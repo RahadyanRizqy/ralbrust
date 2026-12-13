@@ -5,7 +5,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{interval, sleep, MissedTickBehavior};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::collector::MetricsCollector;
 
@@ -56,26 +56,26 @@ impl ExporterTcpClient {
                         node_id = %self.config.node_id,
                         lb_addr = %self.config.lb_addr,
                         interval_ms = self.config.collect_interval_ms,
-                        "connected to parent LB; starting binary metric push stream"
+                        "[SUCCESS] connected to parent LB; starting binary metric push stream"
                     );
                     // Reset backoff once connected
                     backoff_ms = self.config.reconnect_delay_ms;
 
                     if let Err(err) = self.push_loop(&mut stream, &mut shutdown).await {
-                        warn!(
+                        error!(
                             node_id = %self.config.node_id,
                             error = %err,
-                            "TCP stream interrupted; will reconnect"
+                            "[ERROR] TCP metric push failed; will reconnect"
                         );
                     }
                 }
                 Err(err) => {
-                    warn!(
+                    error!(
                         node_id = %self.config.node_id,
                         lb_addr = %self.config.lb_addr,
                         error = %err,
                         retry_ms = backoff_ms,
-                        "failed to connect to parent LB; retrying after backoff"
+                        "[ERROR] failed to connect to parent LB; retrying after backoff"
                     );
                 }
             }
@@ -104,20 +104,38 @@ impl ExporterTcpClient {
     ) -> ralb_common::Result<()> {
         let mut ticker = interval(Duration::from_millis(self.config.collect_interval_ms));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut pushed_count: u64 = 0;
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     let metrics = self.collector.collect();
-                    debug!(
-                        node_id = %metrics.node_id,
-                        cpu = metrics.cpu_usage,
-                        mem = metrics.mem_usage,
-                        rx = metrics.rx_bytes,
-                        tx = metrics.tx_bytes,
-                        "pushing binary NodeMetrics frame"
-                    );
+                    let cpu = metrics.cpu_usage;
+                    let mem = metrics.mem_usage;
+                    let rx = metrics.rx_bytes;
+                    let tx = metrics.tx_bytes;
+
                     write_message(stream, &Message::Metrics(metrics)).await?;
+                    pushed_count = pushed_count.saturating_add(1);
+
+                    if pushed_count == 1 {
+                        info!(
+                            node_id = %self.config.node_id,
+                            cpu = format_args!("{cpu:.4}"),
+                            mem = format_args!("{mem:.4}"),
+                            "[SUCCESS] first binary NodeMetrics frame pushed to LB"
+                        );
+                    } else {
+                        debug!(
+                            node_id = %self.config.node_id,
+                            seq = pushed_count,
+                            cpu = format_args!("{cpu:.4}"),
+                            mem = format_args!("{mem:.4}"),
+                            rx,
+                            tx,
+                            "[SUCCESS] pushed binary NodeMetrics frame"
+                        );
+                    }
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
