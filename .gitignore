@@ -1,0 +1,32 @@
+# Rust
+target/
+Cargo.lock
+
+# Environment variables
+.env
+*.env
+
+# Logs and data
+logs/
+data/
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+
+*.pdf
+
+unused/
+reference-ralb-go/

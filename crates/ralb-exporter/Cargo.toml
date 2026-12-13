@@ -1,0 +1,18 @@
+[package]
+name = "ralb-exporter"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Low-latency child-node metrics exporter pushing binary frames over persistent TCP"
+
+[[bin]]
+name = "ralb-exporter"
+path = "src/main.rs"
+
+[dependencies]
+ralb-common = { path = "../ralb-common" }
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

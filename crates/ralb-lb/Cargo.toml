@@ -1,0 +1,25 @@
+[package]
+name = "ralb-lb"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Parent RALB load balancer receiving persistent binary TCP metrics and selecting least-busy nodes"
+
+[lib]
+name = "ralb_lb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ralb-lb"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+ralb-common = { path = "../ralb-common" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = "0.6"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
