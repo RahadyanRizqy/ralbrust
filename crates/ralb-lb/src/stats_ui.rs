@@ -1,393 +1,189 @@
-/// Self-contained HAProxy-inspired Statistics Report HTML page served when
-/// `STATS_UI_ENABLED=true`. Polls `/health` and `/stats` directly with zero
-/// external CDN dependencies so it works cleanly in isolated VM/container LANs.
-pub const STATS_UI_HTML: &str = r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RALB Statistics Report</title>
+use std::fmt::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::balancer::{HealthResponse, NodeStatsResponse};
+
+/// Renders an ultra-lightweight, zero-JavaScript HAProxy-style HTML stats page.
+///
+/// Uses a single server-rendered table and optional `<meta http-equiv="refresh">`
+/// (default 2s; `?refresh=0` disables auto-refresh) so browser & network overhead
+/// stay minimal.
+pub fn render_stats_html(
+    health: &HealthResponse,
+    stats: &[NodeStatsResponse],
+    refresh_secs: u64,
+) -> String {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut html = String::with_capacity(2048);
+
+    let refresh_meta = if refresh_secs > 0 {
+        format!(r#"<meta http-equiv="refresh" content="{refresh_secs}">"#)
+    } else {
+        String::new()
+    };
+
+    let _ = write!(
+        html,
+        r#"<!DOCTYPE html>
+<html><head><meta charset="utf-8">{refresh_meta}<title>RALB Stats</title>
 <style>
-  * { box-sizing: border-box; }
-  body {
-    font-family: Arial, Helvetica, sans-serif;
-    font-size: 12px;
-    color: #111;
-    background: #fff;
-    margin: 12px 16px;
-  }
-  h1 {
-    margin: 0 0 4px 0;
-    font-size: 20px;
-    color: #4a3080;
-    font-weight: bold;
-  }
-  .subtitle {
-    margin: 0 0 8px 0;
-    font-size: 16px;
-    font-style: italic;
-    color: #4a3080;
-    font-weight: bold;
-  }
-  hr.top-rule {
-    border: none;
-    border-top: 2px solid #222;
-    margin: 6px 0 10px 0;
-  }
-  .section-bar {
-    background: #e8e8d0;
-    color: #9e1b32;
-    font-weight: bold;
-    font-size: 13px;
-    padding: 4px 8px;
-    border-bottom: 1px solid #c5c5a5;
-    margin-bottom: 8px;
-  }
-  .info-grid {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 16px;
-    flex-wrap: wrap;
-    margin-bottom: 14px;
-  }
-  .proc-info {
-    line-height: 1.55;
-    font-family: Arial, Helvetica, sans-serif;
-  }
-  .proc-info b { color: #000; }
-  .legend {
-    border: 1px solid #bbb;
-    background: #fafafa;
-    padding: 6px 10px;
-    font-size: 11px;
-    line-height: 1.6;
-  }
-  .legend-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .swatch {
-    display: inline-block;
-    width: 12px;
-    height: 12px;
-    border: 1px solid #666;
-  }
-  .sw-best { background: #b8f5b8; }
-  .sw-up   { background: #e2ffe2; }
-  .sw-warn { background: #fff4a3; }
-  .sw-down { background: #ff9c9c; }
-  .controls {
-    margin: 6px 0 12px 0;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .controls button, .controls select {
-    font-size: 11px;
-    padding: 3px 8px;
-    border: 1px solid #777;
-    background: #f2f2f2;
-    cursor: pointer;
-  }
-  .controls button:hover { background: #e4e4e4; }
-  .px-tab {
-    display: inline-block;
-    background: #9e143e;
-    color: #fff;
-    font-weight: bold;
-    padding: 3px 16px;
-    font-size: 12px;
-    border-top-left-radius: 2px;
-    border-top-right-radius: 2px;
-  }
-  table.stats {
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 16px;
-    font-size: 11.5px;
-  }
-  table.stats th {
-    background: #20b2aa;
-    color: #000;
-    font-weight: bold;
-    border: 1px solid #555;
-    padding: 4px 6px;
-    text-align: center;
-    white-space: nowrap;
-  }
-  table.stats td {
-    border: 1px solid #888;
-    padding: 4px 6px;
-    text-align: right;
-    white-space: nowrap;
-  }
-  table.stats td.left { text-align: left; }
-  table.stats td.center { text-align: center; }
-  tr.row-best td { background: #b8f5b8; font-weight: bold; }
-  tr.row-up td   { background: #e2ffe2; }
-  tr.row-warn td { background: #fff4a3; }
-  tr.row-down td { background: #ff9c9c; }
-  tr.row-summary td {
-    background: #e8e6d5;
-    font-weight: bold;
-  }
-  .score-bar-wrap {
-    display: inline-block;
-    width: 64px;
-    height: 9px;
-    background: #ddd;
-    border: 1px solid #777;
-    vertical-align: middle;
-    margin-right: 5px;
-  }
-  .score-bar-fill {
-    height: 100%;
-    background: #1f8a4c;
-  }
-  .badge-best {
-    display: inline-block;
-    background: #146c2e;
-    color: #fff;
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 2px;
-    margin-left: 4px;
-  }
-  .err-banner {
-    display: none;
-    background: #ffd6d6;
-    border: 1px solid #c00;
-    color: #900;
-    padding: 6px 10px;
-    margin-bottom: 10px;
-    font-weight: bold;
-  }
-  .footnote {
-    font-size: 11px;
-    color: #555;
-    margin-top: 4px;
-  }
-</style>
-</head>
-<body>
-  <h1>RALB Load Balancer v0.1.0 (Rust)</h1>
-  <div class="subtitle">Statistics Report for pid <span id="hdr-pid">-</span></div>
-  <hr class="top-rule">
+body{{font:12px Arial,sans-serif;margin:10px;color:#111;background:#fff}}
+h1{{margin:0 0 4px;font-size:16px;color:#4a3080}}
+.bar{{background:#e8e8d0;padding:4px 8px;border:1px solid #ccc;margin:6px 0}}
+.nav{{margin:6px 0;font-size:11px}}
+.nav a{{margin-right:8px;color:#036}}
+table{{border-collapse:collapse;width:100%;font-size:11.5px}}
+th{{background:#20b2aa;border:1px solid #555;padding:3px 6px;text-align:center}}
+td{{border:1px solid #888;padding:3px 6px;text-align:right;white-space:nowrap}}
+td.l{{text-align:left}} td.c{{text-align:center}}
+tr.best td{{background:#b8f5b8;font-weight:bold}}
+tr.up td{{background:#e4ffe4}}
+tr.warn td{{background:#fff4a3}}
+tr.down td{{background:#ff9c9c}}
+tr.sum td{{background:#e8e6d5;font-weight:bold}}
+.lg{{margin-top:6px;font-size:11px;color:#444}}
+.lg span{{display:inline-block;padding:0 5px;border:1px solid #777;margin-right:6px}}
+</style></head><body>
+<h1>RALB Statistics Report (pid {pid})</h1>
+<div class="bar"><b>uptime</b>={up} | <b>mode</b>={mode} | <b>nodes</b>={healthy}/{total} UP ({conn} conn) | <b>total_weight</b>={tw} | <b>updates</b>={upd} | <b>best</b>={best}</div>
+<div class="nav"><a href="/?refresh={refresh_secs}">[Refresh]</a><a href="/?refresh=2">[Auto 2s]</a><a href="/?refresh=5">[Auto 5s]</a><a href="/?refresh=0">[Pause]</a>|<a href="/health">/health</a><a href="/stats">/stats</a><a href="/select">/select</a></div>
+<table>
+<thead><tr><th>Node</th><th>Status</th><th>CPU</th><th>Mem</th><th>BW</th><th>RX/s</th><th>TX/s</th><th>Score (0..3)</th><th>Weight</th><th>Age</th></tr></thead>
+<tbody>"#,
+        pid = health.pid,
+        up = fmt_uptime(health.uptime_secs),
+        mode = escape_html(&health.mode),
+        healthy = health.healthy,
+        total = health.nodes,
+        conn = health.connected,
+        tw = health.total_weight,
+        upd = health.update_count,
+        best = health
+            .selected_node
+            .as_deref()
+            .map(escape_html)
+            .unwrap_or_else(|| "-".to_string()),
+    );
 
-  <div id="err-banner" class="err-banner"></div>
+    if stats.is_empty() {
+        html.push_str(r#"<tr><td colspan="10" class="c">No nodes connected</td></tr>"#);
+    } else {
+        let mut weight_sum: u32 = 0;
 
-  <div class="section-bar">&gt; General process information</div>
-  <div class="info-grid">
-    <div class="proc-info">
-      <div><b>pid</b> = <span id="p-pid">-</span> &nbsp;|&nbsp; <b>uptime</b> = <span id="p-uptime">-</span></div>
-      <div><b>mode</b> = <span id="p-mode">-</span> &nbsp;|&nbsp; <b>total_weight</b> = <span id="p-weight">-</span> &nbsp;|&nbsp; <b>net_iface_rate</b> = <span id="p-iface">-</span></div>
-      <div><b>nodes</b> = <span id="p-nodes">0</span> (connected: <span id="p-conn">0</span>, healthy: <span id="p-healthy">0</span>)</div>
-      <div><b>metrics ingested</b> = <span id="p-ingest">0</span> &nbsp;|&nbsp; <b>weight updates</b> = <span id="p-updates">0</span></div>
-      <div><b>least busy target</b> = <span id="p-best">-</span> &nbsp;|&nbsp; <b>last refresh</b> = <span id="p-time">-</span></div>
-    </div>
+        for node in stats {
+            weight_sum = weight_sum.saturating_add(node.weight);
+            let is_best =
+                node.healthy && health.selected_node.as_deref() == Some(node.node_id.as_str());
 
-    <div class="legend">
-      <div class="legend-row"><span class="swatch sw-best"></span> active UP (Least Busy — Highest RALB Score)</div>
-      <div class="legend-row"><span class="swatch sw-up"></span> active UP (Normal Load)</div>
-      <div class="legend-row"><span class="swatch sw-warn"></span> active UP (High Load — Low RALB Score &lt; 1.0)</div>
-      <div class="legend-row"><span class="swatch sw-down"></span> DOWN / Disconnected / Stale</div>
-      <div style="margin-top:4px;color:#444;">RALB Score = 3.0 &minus; (CPU + Mem + BW) &nbsp;|&nbsp; Lowest Score = High Load</div>
-    </div>
-  </div>
+            let (row_class, status) = if !node.healthy {
+                ("down", "DOWN")
+            } else if is_best {
+                ("best", "UP*")
+            } else if node.score.is_some_and(|s| s < 1.0) {
+                ("warn", "UP")
+            } else {
+                ("up", "UP")
+            };
 
-  <div class="controls">
-    <button type="button" onclick="refreshNow()">Refresh Now</button>
-    <label>Auto-refresh:
-      <select id="refresh-interval" onchange="resetTimer()">
-        <option value="1000" selected>1s</option>
-        <option value="2000">2s</option>
-        <option value="5000">5s</option>
-        <option value="0">Off</option>
-      </select>
-    </label>
-    <a href="/health" target="_blank">JSON /health</a>
-    <a href="/stats" target="_blank">JSON /stats</a>
-    <a href="/select" target="_blank">JSON /select</a>
-  </div>
+            let age = if node.last_seen > 0 {
+                format!("{}s", (now_secs - node.last_seen).max(0))
+            } else {
+                "-".to_string()
+            };
 
-  <div class="px-tab">ralb-backend</div>
-  <table class="stats">
-    <thead>
-      <tr>
-        <th rowspan="2">Node ID</th>
-        <th rowspan="2">Address</th>
-        <th rowspan="2">Status</th>
-        <th colspan="3">Resource Utilization</th>
-        <th colspan="4">Network (Bytes / Rate)</th>
-        <th colspan="2">RALB (No Priority)</th>
-        <th rowspan="2">Last Seen</th>
-      </tr>
-      <tr>
-        <th>CPU</th>
-        <th>Memory</th>
-        <th>Bandwidth</th>
-        <th>RX Rate</th>
-        <th>TX Rate</th>
-        <th>RX Total</th>
-        <th>TX Total</th>
-        <th>Score (0..3)</th>
-        <th>Weight</th>
-      </tr>
-    </thead>
-    <tbody id="nodes-body">
-      <tr><td colspan="13" class="center">Loading metrics...</td></tr>
-    </tbody>
-  </table>
+            let score_str = node
+                .score
+                .map(|s| format!("{s:.4}"))
+                .unwrap_or_else(|| "-".to_string());
 
-  <div class="footnote">
-    Weight is distributed directly proportional to RALB availability score: weight<sub>i</sub> = round(score<sub>i</sub> / &Sigma;score &times; total_weight).
-  </div>
+            let (cpu, mem, bw, rx, tx) = if node.healthy {
+                (
+                    format!("{:.1}%", node.cpu_usage * 100.0),
+                    format!("{:.1}%", node.mem_usage * 100.0),
+                    format!("{:.1}%", node.bw_usage * 100.0),
+                    fmt_rate(node.rx_rate),
+                    fmt_rate(node.tx_rate),
+                )
+            } else {
+                (
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                )
+            };
 
-<script>
-let timerId = null;
+            let _ = write!(
+                html,
+                r#"<tr class="{row_class}"><td class="l">{id}</td><td class="c">{status}</td><td>{cpu}</td><td>{mem}</td><td>{bw}</td><td>{rx}</td><td>{tx}</td><td>{score_str}</td><td>{w}</td><td class="c">{age}</td></tr>"#,
+                id = escape_html(&node.node_id),
+                w = node.weight,
+            );
+        }
 
-function fmtUptime(sec) {
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  return `${d}d ${String(h).padStart(2,'0')}h${String(m).padStart(2,'0')}m${String(s).padStart(2,'0')}s`;
-}
-
-function fmtBytes(b) {
-  if (!b || b <= 0) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
-  return (b / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2) + ' ' + units[i];
-}
-
-function fmtRate(bps) {
-  return fmtBytes(bps) + '/s';
-}
-
-function fmtPct(ratio) {
-  if (ratio === null || ratio === undefined) return '-';
-  return (ratio * 100).toFixed(2) + '%';
-}
-
-function fmtLastSeen(ts) {
-  if (!ts) return 'never';
-  const age = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  return age + 's ago';
-}
-
-function esc(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-async function refreshNow() {
-  const errEl = document.getElementById('err-banner');
-  try {
-    const [hRes, sRes] = await Promise.all([fetch('/health'), fetch('/stats')]);
-    if (!hRes.ok || !sRes.ok) throw new Error('HTTP error fetching stats');
-    const health = await hRes.json();
-    const stats = await sRes.json();
-
-    errEl.style.display = 'none';
-    document.getElementById('hdr-pid').textContent = health.pid;
-    document.getElementById('p-pid').textContent = health.pid;
-    document.getElementById('p-uptime').textContent = fmtUptime(health.uptime_secs);
-    document.getElementById('p-mode').textContent = health.mode;
-    document.getElementById('p-weight').textContent = health.total_weight;
-    document.getElementById('p-iface').textContent = fmtRate(health.net_iface_rate);
-    document.getElementById('p-nodes').textContent = health.nodes;
-    document.getElementById('p-conn').textContent = health.connected;
-    document.getElementById('p-healthy').textContent = health.healthy;
-    document.getElementById('p-ingest').textContent = health.ingest_count;
-    document.getElementById('p-updates').textContent = health.update_count;
-    document.getElementById('p-best').textContent = health.selected_node || 'none';
-    document.getElementById('p-time').textContent = new Date().toLocaleTimeString();
-
-    const tbody = document.getElementById('nodes-body');
-    if (!stats.length) {
-      tbody.innerHTML = '<tr><td colspan="13" class="center">No child nodes connected or configured yet.</td></tr>';
-      return;
+        let _ = write!(
+            html,
+            r#"<tr class="sum"><td class="l">Total ({n})</td><td class="c">{up} UP</td><td colspan="6" class="c">RALB Score = 3.0 - (CPU + Mem + BW)</td><td>{weight_sum}</td><td class="c">-</td></tr>"#,
+            n = stats.len(),
+            up = health.healthy,
+        );
     }
 
-    let totalWeight = 0;
-    let totalRx = 0;
-    let totalTx = 0;
-    let healthyCount = 0;
-    let rowsHtml = '';
+    html.push_str(
+        r#"</tbody></table>
+<div class="lg"><span style="background:#b8f5b8">UP* Least Busy</span><span style="background:#e4ffe4">UP</span><span style="background:#fff4a3">UP High Load (&lt;1.0)</span><span style="background:#ff9c9c">DOWN</span>Lowest score = high load.</div>
+</body></html>"#,
+    );
 
-    for (const n of stats) {
-      totalWeight += n.weight || 0;
-      totalRx += n.rx_bytes || 0;
-      totalTx += n.tx_bytes || 0;
-      if (n.healthy) healthyCount++;
+    html
+}
 
-      const isBest = n.healthy && health.selected_node === n.node_id;
-      let cls = 'row-down';
-      let statusLabel = 'DOWN';
-      if (n.healthy) {
-        statusLabel = 'UP';
-        if (isBest) cls = 'row-best';
-        else if (n.score !== null && n.score < 1.0) cls = 'row-warn';
-        else cls = 'row-up';
-      }
-
-      const scorePct = n.score !== null ? Math.max(0, Math.min(100, (n.score / 3.0) * 100)) : 0;
-      const scoreCell = n.score !== null
-        ? `<span class="score-bar-wrap"><span class="score-bar-fill" style="width:${scorePct.toFixed(1)}%"></span></span>${n.score.toFixed(4)}`
-        : '-';
-
-      rowsHtml += `<tr class="${cls}">
-        <td class="left">${esc(n.node_id)}${isBest ? '<span class="badge-best">LEAST BUSY</span>' : ''}</td>
-        <td class="left">${esc(n.addr || '-')}</td>
-        <td class="center">${statusLabel}</td>
-        <td>${n.healthy ? fmtPct(n.cpu_usage) : '-'}</td>
-        <td>${n.healthy ? fmtPct(n.mem_usage) : '-'}</td>
-        <td>${n.healthy ? fmtPct(n.bw_usage) : '-'}</td>
-        <td>${n.healthy ? fmtRate(n.rx_rate) : '-'}</td>
-        <td>${n.healthy ? fmtRate(n.tx_rate) : '-'}</td>
-        <td>${fmtBytes(n.rx_bytes)}</td>
-        <td>${fmtBytes(n.tx_bytes)}</td>
-        <td>${scoreCell}</td>
-        <td>${n.weight}</td>
-        <td class="center">${fmtLastSeen(n.last_seen)}</td>
-      </tr>`;
+fn fmt_uptime(secs: u64) -> String {
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+    if d > 0 {
+        format!("{d}d {h:02}h{m:02}m{s:02}s")
+    } else {
+        format!("{h:02}h{m:02}m{s:02}s")
     }
-
-    rowsHtml += `<tr class="row-summary">
-      <td class="left">Backend Summary</td>
-      <td class="left">${stats.length} node(s)</td>
-      <td class="center">${healthyCount} UP</td>
-      <td colspan="5" class="center">Target: ${esc(health.selected_node || 'none')}</td>
-      <td>${fmtBytes(totalRx)}</td>
-      <td>${fmtBytes(totalTx)}</td>
-      <td class="center">max 3.0</td>
-      <td>${totalWeight}</td>
-      <td class="center">-</td>
-    </tr>`;
-
-    tbody.innerHTML = rowsHtml;
-  } catch (e) {
-    errEl.textContent = 'Failed to fetch RALB stats: ' + e.message;
-    errEl.style.display = 'block';
-  }
 }
 
-function resetTimer() {
-  if (timerId) clearInterval(timerId);
-  const ms = Number(document.getElementById('refresh-interval').value);
-  if (ms > 0) timerId = setInterval(refreshNow, ms);
+fn fmt_rate(bps: f64) -> String {
+    if bps <= 0.0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut val = bps;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
 }
 
-refreshNow();
-resetTimer();
-</script>
-</body>
-</html>
-"##;
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}

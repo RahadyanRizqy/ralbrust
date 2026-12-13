@@ -12,7 +12,13 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::balancer::RalbBalancer;
-use crate::stats_ui::STATS_UI_HTML;
+use crate::stats_ui::render_stats_html;
+
+#[derive(Deserialize)]
+pub struct UiQuery {
+    /// Auto-refresh interval in seconds (`0` disables auto-refresh, default `2`).
+    pub refresh: Option<u64>,
+}
 
 #[derive(Deserialize)]
 pub struct SelectQuery {
@@ -71,8 +77,14 @@ pub async fn run_admin_server(
     }
 }
 
-async fn get_stats_ui() -> Html<&'static str> {
-    Html(STATS_UI_HTML)
+async fn get_stats_ui(
+    State(balancer): State<Arc<RalbBalancer>>,
+    Query(query): Query<UiQuery>,
+) -> Html<String> {
+    let refresh_secs = query.refresh.unwrap_or(2).min(300);
+    let health = balancer.health_snapshot();
+    let stats = balancer.stats_snapshot();
+    Html(render_stats_html(&health, &stats, refresh_secs))
 }
 
 async fn get_health(State(balancer): State<Arc<RalbBalancer>>) -> impl IntoResponse {
