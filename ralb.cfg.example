@@ -1,0 +1,70 @@
+# =====================================================================
+# ralb.cfg — Konfigurasi RALB Rust Load Balancer
+# Struktur blok bergaya HAProxy, disesuaikan khusus untuk alur RALB:
+#   Child (ralb-exporter) --[TCP Biner]--> [ralb]     -> [backend]
+#   Client (HTTP)         --[HTTP]-------> [frontend] -> [backend]
+#   Monitor / Browser     --[HTTP]-------> [stats]
+# =====================================================================
+
+global
+    # Structured logging (enabled | disabled)
+    logging enabled
+    log_level info
+    log_to_file true
+    log_dir logs
+
+    # Perekaman metrik RALB ke CSV (enabled | disabled)
+    csv_logging disabled
+    data_dir data
+
+    # Timeout HTTP reverse proxy
+    timeout connect 5s
+    timeout client  50s
+    timeout server  50s
+
+ralb
+    # Listener raw TCP persisten (bincode) untuk menerima push dari ralb-exporter
+    # Arahkan EXPORTER_LB_ADDR pada tiap child node ke <IP_PARENT>:9090
+    bind 0.0.0.0:9090
+    total_weight 256
+    net_iface_rate 12500000
+    strict_mode false
+    stale_timeout 10s
+    tcp_keepalive 60s
+
+frontend http_in
+    # Entry point trafik HTTP dari client
+    bind 0.0.0.0:80
+    forward_for enabled
+
+stats
+    # Admin JSON API (/health, /api/stats, /select) & Stats UI ringan (zero-JS)
+    bind 0.0.0.0:8080
+    ui enabled
+    uri /stats
+    refresh 2s
+
+backend web_servers
+    # Strategi seleksi berbasis skor RALB (tanpa priority):
+    # - weighted   : distribusi proporsional dari skor RALB (score / sum(score) * total_weight)
+    # - least_busy : selalu pilih 1 node dengan skor RALB tertinggi (beban terendah)
+    strategy weighted
+
+    # Active HTTP health check ke tiap backend
+    healthcheck GET /course
+
+    # Sticky session cookie agar sesi login / cookie aplikasi tetap terjaga:
+    # - insert   : sisipkan Set-Cookie: SERVERID=<tag> untuk sesi baru / failover
+    # - indirect : cabut hanya SERVERID sebelum diteruskan ke backend (cookie aplikasi utuh)
+    # - nocache  : tambah Cache-Control: private saat Set-Cookie disisipkan
+    cookie SERVERID insert indirect nocache
+
+    # Daftar child node:
+    #   server <node_id> <ip:port> cookie <tag> check inter <dur> rise <n> fall <n>
+    # <node_id> harus sama dengan EXPORTER_NODE_ID pada ralb-exporter masing-masing VM/container.
+    # Bobot (weight) dihitung dinamis oleh RALB dari metrik live (CPU, Mem, BW).
+    server laos-1 10.0.0.201:80 cookie s1 check inter 2s rise 3 fall 2
+    server laos-2 10.0.0.202:80 cookie s2 check inter 2s rise 3 fall 2
+    server laos-3 10.0.0.203:80 cookie s3 check inter 2s rise 3 fall 2
+    server laos-4 10.0.0.204:80 cookie s4 check inter 2s rise 3 fall 2
+    server laos-5 10.0.0.205:80 cookie s5 check inter 2s rise 3 fall 2

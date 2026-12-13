@@ -51,53 +51,65 @@ Output binary:
 ```bash
 sudo install -m 0755 target/release/ralb-lb /usr/local/bin/ralb-lb
 sudo mkdir -p /opt/ralb
-sudo cp .env.example /opt/ralb/.env
+sudo cp ralb.cfg.example /opt/ralb/ralb.cfg
 ```
 
-### 3.2 Konfigurasi `/opt/ralb/.env`
+> **Mode Konfigurasi:** `ralb-lb` otomatis membaca `./ralb.cfg` (atau path dari `RALB_CONFIG=/opt/ralb/ralb.cfg`). Jika tidak ada `ralb.cfg`, `ralb-lb` fallback ke `.env` / environment variables.
 
-Prioritas konfigurasi: **Environment Variable proses > file `.env` di working directory > nilai default**.
+### 3.2 Konfigurasi `/opt/ralb/ralb.cfg` (Struktur Blok untuk Alur RALB)
 
-Contoh `/opt/ralb/.env` untuk produksi/pengujian:
+Contoh `/opt/ralb/ralb.cfg` (lengkap dengan listener biner `ralb`, HTTP Reverse Proxy + sticky cookie `SERVERID insert indirect nocache`, `healthcheck GET /course`, dan Stats UI):
 
-```env
-# === Network & Ports ===
-LB_BIND_ADDR=0.0.0.0
-LB_PORT=8080
-ADMIN_PORT=8081
+```cfg
+global
+    logging enabled
+    log_level info
+    log_to_file true
+    log_dir logs
+    csv_logging disabled
+    data_dir data
+    timeout connect 5s
+    timeout client  50s
+    timeout server  50s
 
-# Aktifkan Web UI Stats ringan bergaya HAProxy (GET / dan GET /ui)
-# true = UI aktif | false = route UI tidak di-mount (404)
-STATS_UI_ENABLED=true
+ralb
+    bind 0.0.0.0:9090
+    total_weight 256
+    net_iface_rate 12500000
+    strict_mode false
+    stale_timeout 10s
+    tcp_keepalive 60s
 
-# Opsional: aktifkan raw TCP reverse proxy ke node terpilih
-# Hapus tanda '#' jika ingin meneruskan trafik TCP ke alamat di CHILD_NODES
-# PROXY_PORT=8082
+frontend http_in
+    bind 0.0.0.0:80
+    forward_for enabled
 
-# === RALB Algorithm ===
-TOTAL_WEIGHT=256
-NET_IFACE_RATE=12500000
-STRICT_MODE=false
-SCRAPE_INTERVAL_MS=1000
-STALE_TIMEOUT_SECS=10
-TCP_KEEPALIVE=60
+stats
+    bind 0.0.0.0:8080
+    ui enabled
+    uri /stats
+    refresh 2s
 
-# Daftar child node (format: id:ip:port dipisahkan koma)
-# Wajib cocok dengan EXPORTER_NODE_ID di masing-masing child jika memakai PROXY_PORT
-# atau ingin node terpantau status DOWN sebelum terkoneksi.
-CHILD_NODES=node-01:192.168.1.11:9100,node-02:192.168.1.12:9100,node-03:192.168.1.13:9100
-
-# === Logging (Configurable) ===
-# false = mode senyap zero-overhead | true = cetak [SUCCESS]/[WARN]/[ERROR]
-LOGGING_ENABLED=true
-LOG_LEVEL=info
-LOG_TO_FILE=true
-LOG_DIR=logs
-
-# Opsional: rekam metrik RALB ke data/node_metrics_<timestamp>.csv
-CSV_LOGGING_ENABLED=false
-DATA_DIR=data
+backend web_servers
+    strategy weighted
+    healthcheck GET /course
+    cookie SERVERID insert indirect nocache
+    server laos-1 10.0.0.201:80 cookie s1 check inter 2s rise 3 fall 2
+    server laos-2 10.0.0.202:80 cookie s2 check inter 2s rise 3 fall 2
+    server laos-3 10.0.0.203:80 cookie s3 check inter 2s rise 3 fall 2
+    server laos-4 10.0.0.204:80 cookie s4 check inter 2s rise 3 fall 2
+    server laos-5 10.0.0.205:80 cookie s5 check inter 2s rise 3 fall 2
 ```
+
+*(Bobot `weight` tidak di-hardcode per server karena dihitung otomatis oleh RALB dari metrik live tiap child `ralb-exporter`.)*
+
+**Cara kerja penjagaan sesi (session persistence):**
+- User yang sudah login menerima `Set-Cookie: SERVERID=s1; Path=/; HttpOnly` (cookie aplikasi seperti `PHPSESSID` / `laravel_session` tidak disentuh/tidak hilang).
+- Request berikutnya dengan `SERVERID=s1` selalu dipin ke `laos-1` selama `laos-1` sehat (`UP`), meski bobot RALB berubah dinamis untuk sesi baru.
+- `indirect` menghapus hanya `SERVERID` sebelum request diteruskan ke backend; `nocache` menambah `Cache-Control: private` agar cookie tidak ter-cache proxy perantara.
+- Jika VM yang dipin jatuh (`DOWN`), request otomatis failover ke VM sehat lain (dengan seluruh cookie aplikasi tetap diteruskan; jika aplikasi memakai shared session store seperti Redis/DB, login tetap bertahan saat pindah VM).
+
+*(Alternatif tanpa `ralb.cfg`: tetap bisa memakai `/opt/ralb/.env` seperti di `.env.example`.)*
 
 ### 3.3 Referensi Lengkap Variabel Lingkungan `ralb-lb`
 

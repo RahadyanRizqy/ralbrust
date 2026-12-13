@@ -1,3 +1,4 @@
+pub mod cfg_parser;
 pub mod config;
 pub mod error;
 pub mod logging;
@@ -5,6 +6,10 @@ pub mod metrics;
 pub mod protocol;
 pub mod ralb;
 
+pub use cfg_parser::{
+    BackendConfig, BackendServerConfig, BalanceMode, CookieConfig, FrontendConfig, HttpCheckConfig,
+    RalbCfgFile, StatsFrontendConfig, TimeoutsConfig,
+};
 pub use config::{parse_child_nodes, ChildNode, ExporterConfig, RalbConfig};
 pub use error::{RalbError, Result};
 pub use logging::{init_logging, LogGuard, LoggingConfig};
